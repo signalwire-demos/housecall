@@ -32,7 +32,7 @@ GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "")
 TTL_ENRICHMENT_DAYS = int(os.getenv("TTL_ENRICHMENT_DAYS", "90"))
 
 # AI Model
-AI_MODEL = os.getenv("AI_MODEL", "gpt-oss-120b")
+AI_MODEL = os.getenv("AI_MODEL", "gpt-6-luna")
 AI_TOP_P = float(os.getenv("AI_TOP_P", "0.5"))
 AI_TEMPERATURE = float(os.getenv("AI_TEMPERATURE", "0.5"))
 
