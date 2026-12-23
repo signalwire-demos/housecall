@@ -14,6 +14,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from signalwire import AgentBase, AgentServer
 from signalwire.core.function_result import SwaigFunctionResult
+from signalwire.core.semantic_gate import SemanticGate
 
 import config
 from api_clients import trestle_reverse_phone, geocode_address
@@ -123,6 +124,20 @@ def compute_lead_score(email=None, budget_max=None, timeline=None,
     return min(score, 100)
 
 
+def spoken_result(response):
+    """A tool result the model must answer in words before it calls a tool again.
+
+    Without it the model may call another tool straight after a result, with
+    nobody speaking: book a time the caller never gave, transfer the call
+    before they chose to, move the call on. back_to_back_functions(False)
+    sends the next request with tool_choice "none", so the result is spoken
+    and the next tool waits for the caller. The platform keeps the setting
+    for the rest of the call, so a result that must lead straight into
+    another tool has to turn chaining back on itself.
+    """
+    return SwaigFunctionResult(response).back_to_back_functions(False)
+
+
 class TrentonAgent(AgentBase):
     """Trenton - AI Real Estate Voice Agent"""
 
@@ -186,11 +201,19 @@ class TrentonAgent(AgentBase):
         contexts = self.define_contexts()
         ctx = contexts.add_context("default")
 
+        # Steps change in code: route_caller, search_properties and the other
+        # tools call swml_change_step, which doesn't need valid_steps. So
+        # valid_steps is empty wherever a tool covers every way out, and the
+        # model gets no next_step tool to move the call on by itself. Two
+        # exceptions: collect_lead_profile, whose gather moves on to
+        # save_lead_step, and the scheduling steps, where no tool goes back to
+        # main_menu.
+
         # GREETING — customized per caller in _per_call_config
         greeting = ctx.add_step("greeting")
         greeting.add_section("Task", "Welcome the caller and determine their needs")
         greeting.set_functions(["route_caller"])
-        greeting.set_valid_steps(["collect_lead_profile", "main_menu"])
+        greeting.set_valid_steps([])
 
         # COLLECT LEAD PROFILE — gather_info for new callers
         ctx.add_step("collect_lead_profile") \
@@ -242,7 +265,7 @@ class TrentonAgent(AgentBase):
                 "Call save_lead immediately — lead data is in ${lead_answers}",
             ]) \
             .set_functions(["save_lead"]) \
-            .set_valid_steps(["main_menu"])
+            .set_valid_steps([])
 
         # MAIN MENU
         main_menu = ctx.add_step("main_menu")
@@ -256,7 +279,7 @@ class TrentonAgent(AgentBase):
             "For a new caller, proactively suggest: 'Would you like me to search for properties in your preferred area?'",
         ])
         main_menu.set_functions(["route_caller", "search_properties", "check_availability", "modify_appointment", "cancel_appointment"])
-        main_menu.set_valid_steps(["property_search", "speed_tour", "schedule_appointment", "schedule_viewing", "agent_transfer", "wrap_up"])
+        main_menu.set_valid_steps([])
 
         # PROPERTY SEARCH
         property_search = ctx.add_step("property_search")
@@ -269,7 +292,7 @@ class TrentonAgent(AgentBase):
             "If no results found, suggest broadening criteria (different area, higher budget, different type)",
         ])
         property_search.set_functions(["search_properties", "route_caller"])
-        property_search.set_valid_steps(["speed_tour", "main_menu", "wrap_up"])
+        property_search.set_valid_steps([])
 
         # SPEED TOUR
         speed_tour = ctx.add_step("speed_tour")
@@ -285,7 +308,7 @@ class TrentonAgent(AgentBase):
         ])
         speed_tour.set_functions(["present_property", "next_property",
                                   "schedule_viewing_for_property", "route_caller"])
-        speed_tour.set_valid_steps(["schedule_viewing", "main_menu", "wrap_up"])
+        speed_tour.set_valid_steps([])
 
         # SCHEDULE VIEWING
         schedule_viewing = ctx.add_step("schedule_viewing")
@@ -293,11 +316,11 @@ class TrentonAgent(AgentBase):
         schedule_viewing.add_bullets("Process", [
             "Ask what date and time work for the caller",
             "Call check_availability to verify no conflicts",
-            "If available, proceed to confirm the appointment",
+            "If it's available, call book_appointment once the caller says yes to that slot",
             "If not available, suggest alternative times",
         ])
         schedule_viewing.set_functions(["check_availability", "book_appointment", "decline_appointment"])
-        schedule_viewing.set_valid_steps(["confirm_appointment", "schedule_viewing", "main_menu"])
+        schedule_viewing.set_valid_steps(["main_menu"])
 
         # SCHEDULE APPOINTMENT (general - consultation/callback)
         schedule_appointment = ctx.add_step("schedule_appointment")
@@ -305,10 +328,10 @@ class TrentonAgent(AgentBase):
         schedule_appointment.add_bullets("Process", [
             "Ask what type of appointment they'd like (viewing, consultation, callback)",
             "Collect preferred date and time",
-            "Call check_availability then book_appointment",
+            "Call check_availability with the date and time they gave, then book_appointment once they say yes to that slot",
         ])
         schedule_appointment.set_functions(["check_availability", "book_appointment", "decline_appointment"])
-        schedule_appointment.set_valid_steps(["confirm_appointment", "main_menu"])
+        schedule_appointment.set_valid_steps(["main_menu"])
 
         # CONFIRM APPOINTMENT
         confirm_appointment = ctx.add_step("confirm_appointment")
@@ -319,7 +342,7 @@ class TrentonAgent(AgentBase):
             "Ask if there's anything else they need",
         ])
         confirm_appointment.set_functions(["route_caller"])
-        confirm_appointment.set_valid_steps(["main_menu", "wrap_up"])
+        confirm_appointment.set_valid_steps([])
 
         # AGENT TRANSFER
         agent_transfer = ctx.add_step("agent_transfer")
@@ -330,7 +353,7 @@ class TrentonAgent(AgentBase):
             "If callback, call schedule_callback",
         ])
         agent_transfer.set_functions(["transfer_to_agent", "schedule_callback", "route_caller"])
-        agent_transfer.set_valid_steps(["wrap_up", "main_menu"])
+        agent_transfer.set_valid_steps([])
 
         # WRAP UP
         wrap_up = ctx.add_step("wrap_up")
@@ -352,7 +375,7 @@ class TrentonAgent(AgentBase):
             "Route to the appropriate step based on caller's response",
         ])
         error_recovery.set_functions(["route_caller"])
-        error_recovery.set_valid_steps(["main_menu", "property_search", "schedule_appointment", "agent_transfer", "wrap_up"])
+        error_recovery.set_valid_steps([])
 
     @staticmethod
     def _format_appointments_for_ai(appointments):
@@ -503,10 +526,12 @@ class TrentonAgent(AgentBase):
                 "lead_score": score,
             }
 
+            # The next step opens with search_properties, with nothing for the
+            # caller to answer first: allow that one call.
             result = SwaigFunctionResult(
                 f"Profile saved.\n{first_name} {last_name}, score {score}/100.\n"
                 "Now search for properties matching their preferences by calling search_properties."
-            )
+            ).back_to_back_functions(True)
             result.update_global_data({
                 "lead_profile": lead_profile,
                 "is_new_caller": False,
@@ -540,10 +565,14 @@ class TrentonAgent(AgentBase):
             has_profile = bool(global_data.get("lead_profile"))
 
             # For new callers wanting to search, collect their info first
+            # Profile collection runs as it always has, with chaining on: the
+            # gather step submits each answer and, when it is done, the bridge
+            # step calls save_lead and save_lead calls search_properties, none
+            # of them waiting for the caller. search_properties turns it off.
             if intent == "search_properties" and is_new and not has_profile:
                 result = SwaigFunctionResult(
                     "Let me get a few details first so I can find the best properties for you."
-                )
+                ).back_to_back_functions("forever")
                 _change_step(result, "collect_lead_profile")
                 return result
 
@@ -557,7 +586,12 @@ class TrentonAgent(AgentBase):
                 "main_menu": "main_menu",
             }
             next_step = step_map.get(intent, "main_menu")
-            result = SwaigFunctionResult(f"Routing to {next_step}.")
+            if next_step in ("property_search", "wrap_up"):
+                # These steps open with a call (search_properties,
+                # summarize_conversation), not a question: allow that one.
+                result = SwaigFunctionResult(f"Routing to {next_step}.").back_to_back_functions(True)
+            else:
+                result = spoken_result(f"Routing to {next_step}.")
             _change_step(result, next_step)
             return result
 
@@ -620,7 +654,7 @@ class TrentonAgent(AgentBase):
             logger.info(f"search_properties: found {len(results)} results")
 
             if not results:
-                return SwaigFunctionResult(
+                return spoken_result(
                     "No properties found matching those exact criteria. "
                     "Ask the caller if they'd like to broaden the search — "
                     "try a different area, adjust the price range, or a different property type. "
@@ -639,7 +673,7 @@ class TrentonAgent(AgentBase):
             response = f"Found {len(results)} properties. Here's the first one:\n\n{summaries[0]}"
             response += "\n\nAsk the caller if they'd like to schedule a viewing, hear more details, or move to the next property."
 
-            result = SwaigFunctionResult(response)
+            result = spoken_result(response)
             _sync_summary(result, state)
             _change_step(result, "speed_tour")
             return result
@@ -669,7 +703,7 @@ class TrentonAgent(AgentBase):
                 prop = state.get("current_property")
 
             if not prop:
-                return SwaigFunctionResult("No property to present. Try searching first.")
+                return spoken_result("No property to present. Try searching first.")
 
             features = prop.get("features", [])
             if isinstance(features, str):
@@ -692,7 +726,7 @@ class TrentonAgent(AgentBase):
                 f"Key features include {feature_str}."
             )
 
-            return SwaigFunctionResult(detail)
+            return spoken_result(detail)
 
         # ─── 5. NEXT PROPERTY ─────────────────────────────────────────
 
@@ -712,7 +746,7 @@ class TrentonAgent(AgentBase):
             idx = state.get("tour_index", 0) + 1
 
             if idx >= len(results):
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     "That was the last property in our results. "
                     "Would you like to search with different criteria, schedule a viewing for any property we discussed, "
                     "or is there anything else I can help with?"
@@ -724,7 +758,7 @@ class TrentonAgent(AgentBase):
             state["current_property"] = results[idx]
             save_call_state(call_id, state)
 
-            result = SwaigFunctionResult(f"Next property.\n\n{summaries[idx]}")
+            result = spoken_result(f"Next property.\n\n{summaries[idx]}")
             _sync_summary(result, state)
             return result
 
@@ -753,7 +787,7 @@ class TrentonAgent(AgentBase):
                 prop = state.get("current_property")
 
             if not prop:
-                return SwaigFunctionResult("No property selected. Let's search for properties first.")
+                return spoken_result("No property selected. Let's search for properties first.")
 
             state["appointment_draft"] = {
                 "property_id": prop.get("id"),
@@ -763,7 +797,7 @@ class TrentonAgent(AgentBase):
             }
             save_call_state(call_id, state)
 
-            result = SwaigFunctionResult(
+            result = spoken_result(
                 f"Setting up a viewing for {prop.get('address', 'the property')}. "
                 "What date and time work best for you?"
             )
@@ -792,16 +826,16 @@ class TrentonAgent(AgentBase):
             time_str = normalize_time(args.get("time", ""))
 
             if not date_str or not time_str:
-                return SwaigFunctionResult("Please provide both a date and time.")
+                return spoken_result("Please provide both a date and time.")
 
             has_conflict = check_appointment_conflict(date_str, time_str)
             if has_conflict:
-                return SwaigFunctionResult(
+                return spoken_result(
                     f"That time slot on {date_str} at {time_str} is already booked. "
                     "Could we try a different time?"
                 )
 
-            return SwaigFunctionResult(
+            return spoken_result(
                 f"{date_str} at {time_str} is available. "
                 "Shall I go ahead and book it?"
             )
@@ -882,7 +916,7 @@ class TrentonAgent(AgentBase):
                 sms_body += f"Property: {property_address}\n"
             sms_body += f"Agent: {config.AGENT_NAME}\nThank you for choosing HouseCall!"
 
-            result = SwaigFunctionResult(
+            result = spoken_result(
                 f"Appointment booked.\n{appt_type.title()} on {date_str} at {time_str}"
                 f"{' at ' + property_address if property_address else ''}. "
                 "An SMS confirmation has been sent."
@@ -907,7 +941,7 @@ class TrentonAgent(AgentBase):
             parameters={"type": "object", "properties": {}, "required": []},
         )
         def _decline_appointment(args, raw_data):
-            result = SwaigFunctionResult("No problem. What other date or time works for you?")
+            result = spoken_result("No problem. What other date or time works for you?")
             _change_step(result, "schedule_viewing")
             return result
 
@@ -922,13 +956,13 @@ class TrentonAgent(AgentBase):
         )
         def _transfer_to_agent(args, raw_data):
             if config.AGENT_PHONE:
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     f"Transferring you to {config.AGENT_NAME} now. One moment please."
                 )
                 result.swml_transfer(dest=config.AGENT_PHONE)
                 return result
             else:
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     f"{config.AGENT_NAME} isn't available for a direct transfer right now. "
                     "Would you like me to schedule a callback instead?"
                 )
@@ -971,10 +1005,11 @@ class TrentonAgent(AgentBase):
                 notes=args.get("notes", "Callback requested"),
             )
 
+            # wrap_up opens with summarize_conversation: allow that one call.
             result = SwaigFunctionResult(
                 f"Callback scheduled for {date_str} at {time_str}. "
                 f"{config.AGENT_NAME} will call you back."
-            )
+            ).back_to_back_functions(True)
             _change_step(result, "wrap_up")
             return result
 
@@ -994,6 +1029,25 @@ class TrentonAgent(AgentBase):
                 },
                 "required": ["appointment_id"],
             },
+            # A returning caller is offered modify_appointment on the first
+            # turn, before they've said anything, and nothing stops the model
+            # moving an appointment as it greets them. The gate asks a
+            # decision model, before the platform runs it, whether the caller
+            # asked for the change. It doesn't compare dates: the caller says
+            # "next Tuesday", the function gets 2026-03-17.
+            gates=[SemanticGate(
+                "In `conversation`, did the caller's most recent turn ask to "
+                "move an appointment to a new date or time, either by saying "
+                "when they want it, or by agreeing when the assistant had just "
+                "read the new date or time back to them?",
+                threshold=0.8,
+                on_fail=spoken_result(
+                    "modify_appointment was not run: the caller hasn't asked to move it to that time."
+                ),
+                true_means="The caller asked to reschedule and gave or agreed to the new date or time.",
+                false_means="The caller hasn't spoken since being asked, or hasn't asked to reschedule, or hasn't given a new time.",
+                id="caller_asked_to_reschedule",
+            )],
         )
         def _modify_appointment(args, raw_data):
             appt_id = args["appointment_id"]
@@ -1004,21 +1058,21 @@ class TrentonAgent(AgentBase):
             appt = get_appointment_by_id(appt_id)
             logger.info(f"modify_appointment: lookup result={appt!r}")
             if not appt:
-                return SwaigFunctionResult("I couldn't find that appointment. Let me check your upcoming appointments again.")
+                return spoken_result("I couldn't find that appointment. Let me check your upcoming appointments again.")
 
             # Use existing values for whichever field wasn't provided
             final_date = new_date or appt.get("appointment_date", "")
             final_time = new_time or appt.get("appointment_time", "")
 
             if not final_date or not final_time:
-                return SwaigFunctionResult(
+                return spoken_result(
                     "I need at least a new date or time to reschedule. "
                     "What date and time would work better for you?"
                 )
 
             has_conflict = check_appointment_conflict(final_date, final_time)
             if has_conflict:
-                return SwaigFunctionResult(
+                return spoken_result(
                     f"That time slot on {final_date} at {final_time} is already booked. "
                     "Could we try a different time?"
                 )
@@ -1036,12 +1090,12 @@ class TrentonAgent(AgentBase):
             if caller_phone:
                 upcoming = get_upcoming_appointments_by_phone(caller_phone)
                 appt_summaries = _format_appointments_for_ai(upcoming)
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     f"Appointment rescheduled to {final_date} at {final_time}."
                 )
                 result.update_global_data({"upcoming_appointments": appt_summaries})
             else:
-                result = SwaigFunctionResult(
+                result = spoken_result(
                     f"Appointment rescheduled to {final_date} at {final_time}."
                 )
             return result
@@ -1061,6 +1115,21 @@ class TrentonAgent(AgentBase):
                 },
                 "required": ["appointment_id"],
             },
+            # Offered on a returning caller's first turn, like
+            # modify_appointment, and a cancellation can't be taken back.
+            gates=[SemanticGate(
+                "In `conversation`, did the caller's most recent turn ask to "
+                "cancel an appointment, either by saying so, or by agreeing "
+                "when the assistant had just asked them to confirm cancelling "
+                "it?",
+                threshold=0.8,
+                on_fail=spoken_result(
+                    "cancel_appointment was not run: the caller hasn't asked to cancel."
+                ),
+                true_means="The caller asked to cancel, or said yes when asked to confirm the cancellation.",
+                false_means="The caller hasn't spoken since being asked, or wants to keep or move it, or said something else.",
+                id="caller_asked_to_cancel",
+            )],
         )
         def _cancel_appointment(args, raw_data):
             appt_id = args["appointment_id"]
@@ -1070,7 +1139,7 @@ class TrentonAgent(AgentBase):
             appt = get_appointment_by_id(appt_id)
             logger.info(f"cancel_appointment: lookup result={appt!r}")
             if not appt:
-                return SwaigFunctionResult("I couldn't find that appointment.")
+                return spoken_result("I couldn't find that appointment.")
 
             notes = appt.get("notes", "") or ""
             if reason:
@@ -1083,10 +1152,10 @@ class TrentonAgent(AgentBase):
             if caller_phone:
                 upcoming = get_upcoming_appointments_by_phone(caller_phone)
                 appt_summaries = _format_appointments_for_ai(upcoming)
-                result = SwaigFunctionResult("Appointment cancelled.")
+                result = spoken_result("Appointment cancelled.")
                 result.update_global_data({"upcoming_appointments": appt_summaries})
             else:
-                result = SwaigFunctionResult("Appointment cancelled.")
+                result = spoken_result("Appointment cancelled.")
             return result
 
         # ─── 14. SUMMARIZE CONVERSATION ───────────────────────────────
@@ -1132,7 +1201,7 @@ class TrentonAgent(AgentBase):
                 properties_discussed=props_discussed,
             )
 
-            return SwaigFunctionResult("Call summary saved.")
+            return spoken_result("Call summary saved.")
 
     def _per_call_config(self, query_params, body_params, headers, agent):
         """Pre-call enrichment and returning caller detection."""
@@ -1241,7 +1310,7 @@ class TrentonAgent(AgentBase):
 
             greeting_step.add_bullets("Process", greeting_bullets)
             greeting_step.set_functions(["route_caller", "search_properties", "check_availability", "modify_appointment", "cancel_appointment"])
-            greeting_step.set_valid_steps(["main_menu", "property_search", "speed_tour", "schedule_appointment", "schedule_viewing", "agent_transfer"])
+            greeting_step.set_valid_steps([])
 
             # Remove profile collection steps
             for step_name in ["collect_lead_profile", "save_lead_step"]:
@@ -1280,7 +1349,7 @@ class TrentonAgent(AgentBase):
                 "If they want to speak with the agent directly — call route_caller with intent 'speak_to_agent'",
             ])
             greeting_step.set_functions(["route_caller"])
-            greeting_step.set_valid_steps(["collect_lead_profile", "agent_transfer"])
+            greeting_step.set_valid_steps([])
 
     def _render_swml(self, call_id=None, modifications=None):
         """Dump SWML to stderr for debugging."""
